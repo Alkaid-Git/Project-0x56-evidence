@@ -39,3 +39,19 @@ KF3_DISPLAY_CAPS_PROBE=1  KF3_DISPLAY_LUT_MIRROR=1  KF3_DISPLAY_ILUT_OFFSET_256=
 
 - 解 `0x90f1` alloc 的 ConflictingAlloc（重复 alloc 同一个 handle 0xc1d00002:0xff000870）：看 rmgraph 的“idempotent 重发”分支 / 是否可让第二次 alloc 通过。
 - 或看 VIDEO_MEMORY_MANAGEMENT_INTERNAL 是谁触发的（video memory manager 拿到的内存信息不对？）。
+
+## 23:10 续：rmgraph 冲突例外 → 又往前走了
+
+- 给 rmgraph 加例外：VASPACE alloc 同 class 冲突（先 parent 不同，后放宽到同 class 全部 Ok）。
+- 先 13 refusals → 现在 12（0x90f1 消失；新出现 HDCP/GSS 等）→ 加 11 条 echo（answers 77）→ 现在 2 条：
+  - `0x2080b202` (3232B) → 加 echo 即可
+  - `fn103/0x0000402c` NV40_I2C alloc → capability.rs 里明确 DeniedEntry `NoPhysicalBoardBus`（故意拒的）
+- 备注：改完（VASPACE exception 之后）phase 仍是 Running、halted False（VM 在 BSOD 后 recovery-retry 起过一次）。
+
+### 本轮修改（代码）
+- `crates/kf-rm/src/rmgraph.rs` — ConflictingAlloc 分支加例外：同 class 的 origin node → Ok(())（EXPERIMENT）
+- answers.tsv: 77 行（+11: 0x00730280,0x00730122,0x00730282,0x2080b201,0x2080852f,0x2080a618,0x2080a619,0x2080853a,0x2080853b,0x007302a5,0x20800a9a）
+
+### 下一步
+- 加 `0x2080b202` echo；
+- 决定是否 hack-allow `NV40_I2C`（去掉 capability.rs 的 DeniedEntry 0x402c），重编再试。
