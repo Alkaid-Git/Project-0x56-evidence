@@ -70,3 +70,11 @@ KF3_DISPLAY_CAPS_PROBE=1  KF3_DISPLAY_LUT_MIRROR=1  KF3_DISPLAY_ILUT_OFFSET_256=
 2. 19 flag（+11 echo）：1 refusal（VASPACE 冲突）→ Running 保持 → BSOD VIDEO_MEMORY_MANAGEMENT_INTERNAL
 3. +rmgraph VASPACE 例外、+11 echo：12 → 2 refusals → BSOD 未看（应该同 2 之前）
 4. +NV40_I2C 放行 + 0x2080b202 echo：**0 refusals** → BSOD **SYSTEM_SERVICE_EXCEPTION (nvlddmkm.sys)**
+
+## 00:47 — 小目标（每项只测一次）：re-home 版本
+
+- 把 rmgraph 的 VASPACE 冲突例外从 `Ok(())`（不改状态）改成 **re-home**：把 node 的 parent/facts 更新成新声明，children 边也搬过去。
+- 重编 → 开机一次：**refusals 0**；phase `Running` 只打了 3 行就没了；log 停在 00:44:53，qemu 进程消失（约启动后 13s）。
+  → 和以前「BSOD→自动重启→qemu 按 reboot=shutdown 退出」的模式一样，所以 **很可能又 BSOD 了**，只是没来得及截图。
+- 没拿到 bugcheck 参数/minidump（qemu 已退出；要读得再开一次机）。
+- 结论：re-home 后 0 refusals → 很快就崩（比之前更早）。
