@@ -55,3 +55,18 @@ KF3_DISPLAY_CAPS_PROBE=1  KF3_DISPLAY_LUT_MIRROR=1  KF3_DISPLAY_ILUT_OFFSET_256=
 ### 下一步
 - 加 `0x2080b202` echo；
 - 决定是否 hack-allow `NV40_I2C`（去掉 capability.rs 的 DeniedEntry 0x402c），重编再试。
+
+## 23:20 续：放行 NV40_I2C 之后 → 0 refusals，但 BSOD 变了
+
+- 改：`rmrpc/mod.rs` 的能力门放行 `h.class == 0x402c`（NV40_I2C）；`chanlink::alloc_shape` 给 0x402c 一个 `NoDeclaredFacts` 形状。
+- 加 `0x2080b202` echo（3232B）→ answers 78。
+- boot：**refusals 0**，phase Running（86 行），halted False。
+- 截图（1024x768）：**蓝屏 Stop code: SYSTEM_SERVICE_EXCEPTION，What failed: nvlddmkm.sys**
+  （上一次是 VIDEO_MEMORY_MANAGEMENT_INTERNAL / 640x480）→ 又变了，驱动是自己在 syscall 里挂。
+- 疑点：我们 rmgraph 的例外只 return Ok(()) 没更新节点（parent/facts 还是旧的）→ 可能造成后续状态不一致。
+
+### 19-flag 线的状态序列
+1. 4 flag：0 refusals → Running → Halted → Code 43
+2. 19 flag（+11 echo）：1 refusal（VASPACE 冲突）→ Running 保持 → BSOD VIDEO_MEMORY_MANAGEMENT_INTERNAL
+3. +rmgraph VASPACE 例外、+11 echo：12 → 2 refusals → BSOD 未看（应该同 2 之前）
+4. +NV40_I2C 放行 + 0x2080b202 echo：**0 refusals** → BSOD **SYSTEM_SERVICE_EXCEPTION (nvlddmkm.sys)**
