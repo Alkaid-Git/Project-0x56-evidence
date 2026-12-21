@@ -78,3 +78,21 @@ KF3_DISPLAY_CAPS_PROBE=1  KF3_DISPLAY_LUT_MIRROR=1  KF3_DISPLAY_ILUT_OFFSET_256=
   → 和以前「BSOD→自动重启→qemu 按 reboot=shutdown 退出」的模式一样，所以 **很可能又 BSOD 了**，只是没来得及截图。
 - 没拿到 bugcheck 参数/minidump（qemu 已退出；要读得再开一次机）。
 - 结论：re-home 后 0 refusals → 很快就崩（比之前更早）。
+
+## 01:05 — 三次尝试用完：拿到 bugcheck 参数了
+
+- attempt 1: 边开机边每 ~2s 截图 → 抓到蓝屏（同 `SYSTEM_SERVICE_EXCEPTION` / nvlddmkm.sys）；中间经历 recovery 一次 → 重试后 Running → BSOD。
+- attempt 2: 再开一次 → 同哈希的蓝屏截图（确定性复现）。
+- attempt 3: 把 19 flag 换回 4 flag（不蓝屏的配置）→ 成功开机（halted True）→ 用 ssh 读 Windows 事件日志 / minidump。
+
+### BugCheck（Event 1001）
+`0x0000003b (0x00000000c0000005, 0xfffff8024622498f, 0xffffab0d557a5e60, 0x0000000000000000)`
+- 0x3B = SYSTEM_SERVICE_EXCEPTION
+- 0xC0000005 = ACCESS_VIOLATION
+- 指令地址 0xfffff8024622498f；访问地址 0xffffab0d557a5e60
+
+### minidump
+5 个 dmp 已拷到 host `/mnt/WD_1_T/ops/obj/kvm/_whack/minidumps/`（PAGEDU64 内核 dump，2.4MB 每个）：
+122126-8828-01 23:12 · 122226-5656 00:44 · 122226-6890 00:53 · 122226-7265 00:56 · 122226-5140 01:01
+
+- 当前 whack FLAGS 已回 4-flag（baseline，SUPPORTED，halted True）。
