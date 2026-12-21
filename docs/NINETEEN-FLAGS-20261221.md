@@ -1,0 +1,41 @@
+# 2026-12-21 22:30 — 19-flag Windows 'Code 0' 集合：状态变了！（不再 Code 43，变成 BSOD 0x10E）
+
+## 发现
+
+`scripts/bench/windows/kf3_flags.sample.env` 里有 **「recorded Windows Code 0 holds」的 19 条 flag**
+（注释说 source = traces/sweep_windows_20261021/p19.flags，2026-10-21）。
+我们之前只用了 4 条：GFX_POOL_PROBE / DISPLAY_CTRL_PROBE / SW_RUNLIST_PROBE / SW_RUNLIST_HOST_OWNED。
+
+19 条：
+```
+KF3_WIN_USER_CHANNELS_PASSTHROUGH=1  KF3_WIN_TWIN_DEFAPI_OBJECT=1  KF3_KERNEL_GR_CE=1  KF3_KERNEL_GR_WORK=1
+KF3_TRANSLATED_CE_RELAY=1  KF3_DEFERRED_API=1  KF3_PREEMPT_BIND_PROBE=1  KF3_DISPLAY_IMP_ENABLE=1
+KF3_DISPLAY_CTRL_PROBE=1  KF3_ZCULL_BIND_PROBE=1  KF3_SW_RUNLIST_HOST_OWNED=1  KF3_ASYNC_PREEMPT=1
+KF3_GFX_POOL_PROBE=1  KF3_SW_RUNLIST_PROBE=1  KF3_MEMORY_LIST_PROBE=1  KF3_DISPLAY_SDR_COLOR=1
+KF3_DISPLAY_CAPS_PROBE=1  KF3_DISPLAY_LUT_MIRROR=1  KF3_DISPLAY_ILUT_OFFSET_256=1
+```
+
+## 结果（一步步加 echo 答案）
+
+1. 19 flags，55 条答案 → refusals **10**（新控制）：
+   `0x00730288` SET_OD_PACKET 60B · `0x20801220` GR_GFX_POOL_INITIALIZE 16B · `0x20801222` GR_GFX_POOL_REMOVE_SLOTS 276B ·
+   `0x00730293` SET_HDMI_SINK_CAPS 12B · `0x007302a2` GET_HDMI_GPU_CAPS 8B · `0x007302a6` GET_HDMI_SCDC_DATA 12B ·
+   `0x00730128` 20B · `0x2080a630` 1160B · `0x2080852e` 528B · plus `fn103/0x000090f1` alloc
+   → echo 加这 9 条 (64) → refusals 3 (`0x20801221` GR_GFX_POOL_ADD_SLOTS 272B, `0x20808530` 912B, alloc 0x90f1)
+   → 再加 2 条 (66) → **refusals 1**：只剩 `fn103/0x000090f1` alloc
+2. 这个 alloc 的拒绝理由：`RPC-REFUSED Objects(Graph(ConflictingAlloc(NodeKey{client:0xc1d00002, handle:0xff000870})))` → 0x56
+   （handle 0xff000870 是 FERMI_VASPACE_A；之前在 log 里 1301 行已有 VAS-DECL）
+3. **phase 到 Running 后不再 Halted**（停了，Running 一直刷），Windows 直接 **蓝屏**：
+   **Stop code: VIDEO_MEMORY_MANAGEMENT_INTERNAL**（screenshot shots/nineteen.png，640x480）
+4. ssh banner 超时 → 系统在 dump。
+
+## 意义
+
+- 4-flag 配置：0 refusals → Running → **Halted** → Code 43。
+- 19-flag 配置：1 refusal（VASPACE alloc conflict）→ Running 保持 → **BSOD VIDEO_MEMORY_MANAGEMENT_INTERNAL**。
+- 状态变了 —— 这条 flag 集合才是“Code 0”那波的配置，值得跟。
+
+## 下一步
+
+- 解 `0x90f1` alloc 的 ConflictingAlloc（重复 alloc 同一个 handle 0xc1d00002:0xff000870）：看 rmgraph 的“idempotent 重发”分支 / 是否可让第二次 alloc 通过。
+- 或看 VIDEO_MEMORY_MANAGEMENT_INTERNAL 是谁触发的（video memory manager 拿到的内存信息不对？）。
