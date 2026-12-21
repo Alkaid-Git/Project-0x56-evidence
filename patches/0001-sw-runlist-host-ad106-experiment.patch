@@ -1,0 +1,247 @@
+diff --git a/crates/kf-gsp/src/boot.rs b/crates/kf-gsp/src/boot.rs
+index 5e757303..5c12aa85 100644
+--- a/crates/kf-gsp/src/boot.rs
++++ b/crates/kf-gsp/src/boot.rs
+@@ -2494,6 +2494,13 @@ impl GspFsm {
+         let payload_max = (self.abi.element_size_max as usize)
+             .saturating_sub(self.abi.element.hdr_size())
+             .saturating_sub(RpcEnvelope::SIZE);
++        // TEMP DEBUG (AD106 experiment, 2026-12-21): log the RmControl command id of every
++        // RmControl RPC so the last one before an unload is identifiable.
++        if cmd.function == RpcFunction::RmControl {
++            if let Ok(q) = self.abi.driver.decode_rpc_control(&cmd.payload) {
++                eprintln!("kf3: RMCTL cmd={:#010x} size={}", q.cmd, q.params_size);
++            }
++        }
+         let out = match policy.respond(cmd) {
+             Some(r) if cmd.function == RpcFunction::RmAlloc => {
+                 cmd.reply_alloc(r.rpc_result, &r.body, &self.abi.driver, payload_max)
+diff --git a/crates/kf-rm/src/sw_runlist_host.rs b/crates/kf-rm/src/sw_runlist_host.rs
+index b9d69877..f040f5e0 100644
+--- a/crates/kf-rm/src/sw_runlist_host.rs
++++ b/crates/kf-rm/src/sw_runlist_host.rs
+@@ -47,6 +47,69 @@ pub fn enabled() -> bool {
+     std::env::var(FLAG).as_deref() == Ok("1")
+ }
+ 
++
++/// ★ AD106-Windows experiment harness (2026-12-21): answers loaded from a TSV file named by
++/// KF3_AD106_ANSWERS so a candidate reply can be tried WITHOUT a rebuild. One answer per line:
++///
++///     <cmd>  <params-size>  echo
++///     <cmd>  <params-size>  hex  <params bytes as hex>
++///
++/// echo = NV_OK and the request's params left as sent. hex = NV_OK and these params bytes
++/// written over the request's. # starts a comment.
++#[derive(Debug, Clone)]
++struct ExperimentAnswer {
++    cmd: u32,
++    size: u32,
++    bytes: Option<Vec<u8>>,
++}
++
++fn load_experiment_answers() -> Vec<ExperimentAnswer> {
++    let Ok(path) = std::env::var("KF3_AD106_ANSWERS") else {
++        return Vec::new();
++    };
++    let Ok(text) = std::fs::read_to_string(&path) else {
++        eprintln!("kf-rm: KF3_AD106_ANSWERS: cannot read {path}");
++        return Vec::new();
++    };
++    let mut out = Vec::new();
++    for (i, line) in text.lines().enumerate() {
++        let l = line.split('#').next().unwrap_or("").trim();
++        if l.is_empty() {
++            continue;
++        }
++        let mut it = l.split_whitespace();
++        let parse = |h: &str| -> Option<u32> {
++            let h = h.strip_prefix("0x").or_else(|| h.strip_prefix("0X")).unwrap_or(h);
++            u32::from_str_radix(h, 16).ok()
++        };
++        let (Some(cmd), Some(size), Some(mode)) = (it.next().and_then(parse), it.next().and_then(parse), it.next()) else {
++            eprintln!("kf-rm: KF3_AD106_ANSWERS: line {}: bad answer", i + 1);
++            continue;
++        };
++        let bytes = if mode == "echo" {
++            None
++        } else if mode == "hex" {
++            let Some(h) = it.next() else { continue };
++            let mut b = Vec::with_capacity(h.len() / 2);
++            let mut ok = h.len() % 2 == 0;
++            for k in (0..h.len()).step_by(2) {
++                match u8::from_str_radix(&h[k..k + 2], 16) { Ok(v) => b.push(v), Err(_) => { ok = false; break; } }
++            }
++            if !ok || b.len() != size as usize {
++                eprintln!("kf-rm: KF3_AD106_ANSWERS: line {}: bad hex for {:#x}", i + 1, cmd);
++                continue;
++            }
++            Some(b)
++        } else {
++            eprintln!("kf-rm: KF3_AD106_ANSWERS: line {}: unknown mode {mode}", i + 1);
++            continue;
++        };
++        out.push(ExperimentAnswer { cmd, size, bytes });
++    }
++    eprintln!("kf-rm: KF3_AD106_ANSWERS: {} answer(s) loaded from {path}", out.len());
++    out
++}
++
+ /// The link.
+ #[derive(Debug, Clone)]
+ pub struct SwRunlistHostOwnedPolicy {
+@@ -54,6 +117,7 @@ pub struct SwRunlistHostOwnedPolicy {
+     cell: Option<&'static sw_runlist::EvidenceCell>,
+     identity: bool,
+     answered: u64,
++    answers: Vec<ExperimentAnswer>,
+ }
+ 
+ impl SwRunlistHostOwnedPolicy {
+@@ -65,6 +129,7 @@ impl SwRunlistHostOwnedPolicy {
+             cell: sw_runlist::cell(driver.driver_version()),
+             identity: false,
+             answered: 0,
++            answers: load_experiment_answers(),
+         }
+     }
+ 
+@@ -85,10 +150,138 @@ impl CommandPolicy for SwRunlistHostOwnedPolicy {
+                     == self.driver.vgx_version();
+             return None;
+         }
++        // ★ AD106-Windows experiment (2026-12-20): the software-runlist path also sends
++        // ALLOC_MEMORY (fn 4). pmsr owns fn4 only for an FBSR SYSTEM MemoryList >1 page;
++        // this one (64-byte prefix, pageCount 0, length 0x7000) fell through. Accept it
++        // with NV_OK and an empty body (as pmsr does) so the boot can carry on.
++        if cmd.function == RpcFunction::Other(4) && self.identity {
++            self.answered += 1;
++            if self.answered <= LOG_CAP {
++                eprintln!(
++                    "kf-rm: SW-RUNLIST HOST-OWNED fn4 ALLOC_MEMORY: NV_OK, empty body — AD106-Windows experiment #{}",
++                    self.answered
++                );
++            }
++            return Some(Reply {
++                rpc_result_private: None,
++                rpc_result: NV_OK,
++                body: Vec::new(),
++            });
++        }
++        if cmd.function == RpcFunction::Free && self.identity {
++            self.answered += 1;
++            if self.answered <= LOG_CAP {
++                eprintln!(
++                    "kf-rm: SW-RUNLIST HOST-OWNED fn10 FREE: NV_OK, empty body — AD106-Windows experiment #{}",
++                    self.answered
++                );
++            }
++            return Some(Reply {
++                rpc_result_private: None,
++                rpc_result: NV_OK,
++                body: Vec::new(),
++            });
++        }
++        // AD106-Windows experiment (2026-12-21): NV2080_CTRL_CMD_FIFO_CONFIG_CTXSW_TIMEOUT
++        // (0x20801110), 8-byte params {NvU32 timeout; NvBool bEnable;} — a set; NV_OK, echo.
++        if cmd.function == RpcFunction::RmControl && self.identity {
++            if let Ok(req) = self.driver.decode_rpc_control(&cmd.payload) {
++                if req.cmd == 0x2080_1110
++                    && !kf_abi::rpc_params_are_serialized(req.rmapi_rpc_flags)
++                    && req.params_size == 8
++                {
++                    let end = req.params_at.checked_add(8)?;
++                    if end <= cmd.payload.len() {
++                        let mut body = cmd.payload.clone();
++                        let st = self.driver.rm_control_wire().status_off;
++                        body.get_mut(st..st + 4)?
++                            .copy_from_slice(&NV_OK.to_le_bytes());
++                        self.answered += 1;
++                        if self.answered <= LOG_CAP {
++                            eprintln!(
++                                "kf-rm: SW-RUNLIST HOST-OWNED FIFO_CONFIG_CTXSW_TIMEOUT 0x20801110: NV_OK, request echoed — AD106-Windows experiment #{}",
++                                self.answered
++                            );
++                        }
++                        return Some(Reply {
++                            rpc_result_private: None,
++                            rpc_result: NV_OK,
++                            body,
++                        });
++                    }
++                }
++            }
++        }
++        // AD106-Windows experiment (2026-12-20): NV2080_CTRL_CMD_BIOS_GET_UEFI_SUPPORT
++        // (0x2080080b), 8-byte params {NvU32 version; NvU32 flags}. With gop=on the answer is
++        // PRESENCE_YES (bits 1:0 = 1) | IS_EFI_INIT_TRUE (bit 3 = 1<<3) -> flags = 0x9.
++        if cmd.function == RpcFunction::RmControl && self.identity {
++            if let Ok(req) = self.driver.decode_rpc_control(&cmd.payload) {
++                if req.cmd == 0x2080_080b
++                    && !kf_abi::rpc_params_are_serialized(req.rmapi_rpc_flags)
++                    && req.params_size == 8
++                {
++                    let end = req.params_at.checked_add(8)?;
++                    if end <= cmd.payload.len() {
++                        let mut body = cmd.payload.clone();
++                        let st = self.driver.rm_control_wire().status_off;
++                        body.get_mut(st..st + 4)?
++                            .copy_from_slice(&NV_OK.to_le_bytes());
++                        let flags: u32 = 1 | (1 << 3);
++                        body.get_mut(req.params_at..req.params_at + 8)?
++                            .copy_from_slice(&[0u8, 0, 0, 0, 9, 0, 0, 0]);
++                        self.answered += 1;
++                        if self.answered <= LOG_CAP {
++                            eprintln!(
++                                "kf-rm: SW-RUNLIST HOST-OWNED BIOS_GET_UEFI_SUPPORT 0x2080080b: NV_OK flags={:#x} (PRESENCE_YES|IS_EFI_INIT_TRUE) — AD106-Windows experiment #{}",
++                                flags, self.answered
++                            );
++                        }
++                        return Some(Reply {
++                            rpc_result_private: None,
++                            rpc_result: NV_OK,
++                            body,
++                        });
++                    }
++                }
++            }
++        }
+         if cmd.function != RpcFunction::RmControl || !self.identity {
+             return None;
+         }
+         let req = self.driver.decode_rpc_control(&cmd.payload).ok()?;
++        // AD106-Windows experiment harness: an answer from the KF3_AD106_ANSWERS file.
++        if let Some(a) = self.answers.iter().find(|a| a.cmd == req.cmd && (a.size == 0 || a.size == req.params_size)) {
++            if !kf_abi::rpc_params_are_serialized(req.rmapi_rpc_flags) {
++                let size = if a.size == 0 { req.params_size } else { a.size };
++                let end = req.params_at.checked_add(size as usize)?;
++                if end <= cmd.payload.len() {
++                    let mut body = cmd.payload.clone();
++                    if req.cmd == 0x2080_0afe {
++                        let mut h = String::new();
++                        for b in &cmd.payload[req.params_at..end] {
++                            h.push_str(&format!("{:02x}", b));
++                        }
++                        eprintln!("kf3: RUSD-INIT-PARAMS hex={h}");
++                    }
++                    let st = self.driver.rm_control_wire().status_off;
++                    body.get_mut(st..st + 4)?.copy_from_slice(&NV_OK.to_le_bytes());
++                    if let Some(b) = &a.bytes {
++                        if b.len() == size as usize {
++                            body.get_mut(req.params_at..end)?.copy_from_slice(b);
++                        }
++                    }
++                    self.answered += 1;
++                    eprintln!(
++                        "kf-rm: AD106 ANSWER (file) {:#010x}: NV_OK, {} — experiment #{}",
++                        req.cmd,
++                        if a.bytes.is_some() { "params written" } else { "request echoed" },
++                        self.answered
++                    );
++                    return Some(Reply { rpc_result_private: None, rpc_result: NV_OK, body });
++                }
++            }
++        }
+         if req.cmd != cell.observed_control
+             || req.rmapi_rpc_flags != 0
+             || req.params_size as usize != cell.observed_control_size
